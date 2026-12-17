@@ -20,6 +20,8 @@ export class FallbackProvider implements ModelProvider {
     private readonly cooldownMs = 5 * 60_000,
     private readonly now: () => number = Date.now,
     private readonly down: Map<string, number> = SHARED_DOWN,
+    /** Answers when every real provider failed (no key needed), so the assistant degrades instead of erroring. */
+    private readonly lastResort?: ModelProvider,
   ) {
     this.name = chain.map((p) => p.name).join("→");
   }
@@ -39,6 +41,7 @@ export class FallbackProvider implements ModelProvider {
         if (OUTAGE.test(err instanceof Error ? `${err.name} ${err.message}` : String(err))) this.down.set(p.name, this.now() + this.cooldownMs);
       }
     }
+    if (this.lastResort) return this.lastResort.generate(req);
     throw last;
   }
 }
@@ -51,17 +54,27 @@ export interface ModelEnvOptions {
   geminiModel?: string;
 }
 
+/** Every key in the named settings (single key or comma/space-separated list), de-duplicated. */
+const keysOf = (get: (n: string) => string | undefined, ...names: string[]) =>
+  [...new Set(names.flatMap((n) => (get(n) ?? "").split(/[\s,;]+/)).filter(Boolean))];
+const named = (p: ModelProvider, name: string): ModelProvider => ({ name, generate: (r) => p.generate(r) });
+
+/** Keyless last resort: a plain apology, so a total outage of every key still gets a reply. */
+export const OFFLINE_REPLY = "I can't reach my AI models right now (all providers are down or out of quota). Your message is saved; please try again in a few minutes.";
+const offline: ModelProvider = { name: "offline", generate: async () => ({ role: "assistant", parts: [{ type: "text", text: OFFLINE_REPLY }] }) };
+
 /**
- * The model for this environment: Gemini (GEMINI_API_KEY) with OpenRouter (OPENROUTER_API_KEY) as the backup;
- * whichever key is missing is simply left out. Null when neither is set. `get` reads one setting (process.env or Deno.env).
+ * The model for this environment: every Gemini key (GEMINI_API_KEY, GEMINI_API_KEY_SPARE, GEMINI_API_KEYS) first, then every
+ * OpenRouter key (OPENROUTER_API_KEY, OPENROUTER_KEY, OPENROUTER_API_KEYS), then the offline reply. A dead key is skipped for
+ * a few minutes. Null when no key is set. `get` reads one setting (process.env or Deno.env).
  */
 export function modelFromEnv(get: (name: string) => string | undefined, o: ModelEnvOptions = {}): ModelProvider | null {
   const f = o.fetch ?? fetch;
   const timeout = o.timeoutMs ?? 60_000;
-  const gemini = get("GEMINI_API_KEY");
-  const router = get("OPENROUTER_API_KEY");
   const chain: ModelProvider[] = [];
-  if (gemini) chain.push(new GeminiProvider(gemini, o.geminiModel ?? (get("GEMINI_MODEL") || "gemini-3.6-flash"), f, timeout, o.meter ?? null));
-  if (router) chain.push(new OpenRouterProvider(router, get("OPENROUTER_MODEL") || "google/gemini-2.5-flash", f, timeout, o.meter ?? null));
-  return chain.length === 0 ? null : chain.length === 1 ? chain[0]! : new FallbackProvider(chain);
+  keysOf(get, "GEMINI_API_KEY", "GEMINI_API_KEY_SPARE", "GEMINI_API_KEYS").forEach((k, i) =>
+    chain.push(named(new GeminiProvider(k, o.geminiModel ?? (get("GEMINI_MODEL") || "gemini-3.6-flash"), f, timeout, o.meter ?? null), i ? `gemini#${i + 1}` : "gemini")));
+  keysOf(get, "OPENROUTER_API_KEY", "OPENROUTER_KEY", "OPENROUTER_API_KEYS").forEach((k, i) =>
+    chain.push(named(new OpenRouterProvider(k, get("OPENROUTER_MODEL") || "google/gemini-2.5-flash", f, timeout, o.meter ?? null), i ? `openrouter#${i + 1}` : "openrouter")));
+  return chain.length === 0 ? null : new FallbackProvider(chain, undefined, undefined, undefined, offline);
 }
